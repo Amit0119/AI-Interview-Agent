@@ -7,20 +7,19 @@ import asyncio
 import concurrent.futures
 from datetime import datetime
 from typing import List, Tuple, Optional
-import librosa
-import torch
 import PyPDF2
+from dotenv import load_dotenv
+from groq import Groq
 
-# Core LangChain Imports
-from langchain_community.embeddings import HuggingFaceEmbeddings
+# Core LangChain Imports (lightweight API-based stack for low-memory environments)
+from langchain_huggingface import HuggingFaceEndpointEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_classic.chains import RetrievalQA
-from langchain_core.prompts import PromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
-from transformers import pipeline, AutoModelForCausalLM, AutoTokenizer
-import whisper
 import edge_tts
+
+load_dotenv()
 # ============================================================================
 # Page Config & Premium UI
 # ============================================================================
@@ -472,32 +471,31 @@ QUESTION_BANK = {
 # ============================================================================
 # Helper Classes
 # ============================================================================
-@st.cache_resource
-def get_audio_model():
-    return whisper.load_model("base")
-
 class AudioProcessor:
+    def __init__(self):
+        self.last_error: Optional[str] = None
+
     def transcribe(self, audio_bytes: bytes) -> str:
-        import tempfile
-        import os
-        model = get_audio_model()
-        
-        # Save bytes to a temporary file
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as f:
-            f.write(audio_bytes)
-            temp_path = f.name
-            
+        self.last_error = None
+        if not audio_bytes or len(audio_bytes) < 1000:
+            return ""
+
+        groq_api_key = os.getenv("GROQ_API_KEY")
+        if not groq_api_key:
+            self.last_error = "GROQ_API_KEY is not configured. Voice transcription is unavailable."
+            return ""
+
         try:
-            # Whisper's load_audio handles format conversion via ffmpeg robustly
-            audio_np = whisper.load_audio(temp_path)
-            result = model.transcribe(audio_np, language="en", fp16=False)
-            return result.get("text", "").strip()
-        finally:
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
+            client = Groq(api_key=groq_api_key)
+            transcription = client.audio.transcriptions.create(
+                file=("recording.wav", audio_bytes, "audio/wav"),
+                model="whisper-large-v3-turbo",
+                language="en",
+            )
+            return (getattr(transcription, "text", "") or "").strip()
+        except Exception as e:
+            self.last_error = f"Voice transcription failed: {e}"
+            return ""
 
 class TextToSpeechProcessor:
     async def synthesize(self, text: str, voice: str) -> bytes:
@@ -887,14 +885,16 @@ def main():
             st.session_state[key] = val
 
     # ---- Sidebar ----
-    from dotenv import load_dotenv
-    load_dotenv()
     gemini_api_key = os.getenv("GOOGLE_API_KEY")
+    hf_api_token = os.getenv("HUGGINGFACEHUB_API_TOKEN")
     if gemini_api_key:
         st.session_state.gemini_api_key = gemini_api_key
     else:
-        st.sidebar.error("Developer: Please set GOOGLE_API_KEY in .env file")
-    
+        st.sidebar.error("Developer: Please set GOOGLE_API_KEY in .env or environment variables")
+
+    if not hf_api_token:
+        st.sidebar.warning("⚠️ HUGGINGFACEHUB_API_TOKEN not set — resume processing requires it.")
+
     st.sidebar.markdown("### 📄 Resume Upload")
     uploaded_files = st.sidebar.file_uploader(
         "Upload Resume (PDF)", type=["pdf"], accept_multiple_files=True, label_visibility="collapsed"
@@ -902,32 +902,41 @@ def main():
 
     if uploaded_files and st.session_state.qa_chain is None:
         if not st.session_state.get("gemini_api_key"):
-            st.sidebar.error("Please enter your Gemini API Key above first.")
+            st.sidebar.error("Please configure GOOGLE_API_KEY in environment variables first.")
+        elif not hf_api_token:
+            st.sidebar.error("Please configure HUGGINGFACEHUB_API_TOKEN in environment variables first.")
         else:
             with st.spinner("🔄 Processing your resume..."):
-                all_text = ""
-                for f in uploaded_files:
-                    pdf = PyPDF2.PdfReader(io.BytesIO(f.read()))
-                    all_text += "\n".join([p.extract_text() for p in pdf.pages])
+                try:
+                    all_text = ""
+                    for f in uploaded_files:
+                        pdf = PyPDF2.PdfReader(io.BytesIO(f.read()))
+                        all_text += "\n".join([p.extract_text() or "" for p in pdf.pages])
 
-                splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=100)
-                chunks = splitter.split_text(all_text)
+                    if not all_text.strip():
+                        st.sidebar.error("❌ Could not extract readable text from the uploaded PDF.")
+                    else:
+                        splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=100)
+                        chunks = splitter.split_text(all_text)
 
-                vectorstore = FAISS.from_texts(
-                    chunks,
-                    HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
-                )
+                        embeddings = HuggingFaceEndpointEmbeddings(
+                            model="sentence-transformers/all-MiniLM-L6-v2",
+                            huggingfacehub_api_token=hf_api_token,
+                        )
+                        vectorstore = FAISS.from_texts(chunks, embeddings)
 
-                llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0.7)
+                        llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0.7)
 
-                st.session_state.llm = llm
-                st.session_state.resume_text = all_text
-                st.session_state.qa_chain = RetrievalQA.from_chain_type(
-                    llm=llm,
-                    chain_type="stuff",
-                    retriever=vectorstore.as_retriever()
-                )
-                st.sidebar.success("✅ Resume processed!")
+                        st.session_state.llm = llm
+                        st.session_state.resume_text = all_text
+                        st.session_state.qa_chain = RetrievalQA.from_chain_type(
+                            llm=llm,
+                            chain_type="stuff",
+                            retriever=vectorstore.as_retriever()
+                        )
+                        st.sidebar.success("✅ Resume processed!")
+                except Exception as e:
+                    st.sidebar.error(f"❌ Failed to process resume: {e}")
 
     # Sidebar controls
     if st.session_state.qa_chain:
@@ -1450,8 +1459,9 @@ def main():
             if audio_bytes and audio_bytes != st.session_state.get("last_audio_bytes"):
                 st.session_state.last_audio_bytes = audio_bytes
                 
+                processor = AudioProcessor()
                 with st.spinner(f"Transcribing {len(audio_bytes)} bytes of audio..."):
-                    user_text = AudioProcessor().transcribe(audio_bytes)
+                    user_text = processor.transcribe(audio_bytes)
                 
                 if user_text:
                     # Append or set the answer
@@ -1463,6 +1473,8 @@ def main():
                     st.success(f"🗣️ Added to answer: {user_text}")
                     time.sleep(1.5) # brief pause to show the info message
                     st.rerun()
+                elif processor.last_error:
+                    st.warning(f"⚠️ {processor.last_error} Please type your answer below.")
                 else:
                     st.warning(f"⚠️ Audio processed ({len(audio_bytes)} bytes) but no speech was detected. Please check your mic and try again.")
         except Exception as e:

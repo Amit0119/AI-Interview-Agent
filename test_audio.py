@@ -1,45 +1,38 @@
-import whisper
-import tempfile
+import io
 import os
+import struct
+import wave
+from dotenv import load_dotenv
+from groq import Groq
+
 
 def transcribe_test():
+    load_dotenv()
+    groq_api_key = os.getenv("GROQ_API_KEY")
+    if not groq_api_key:
+        print("GROQ_API_KEY not set. Skipping live Groq transcription test.")
+        return
+
     try:
-        model = whisper.load_model("base")
-        print("Model loaded.")
-        
-        # Create a small dummy WAV file
-        import wave, struct
-        dummy_wav = b""
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            with wave.open(f, 'wb') as wav:
-                wav.setnchannels(1)
-                wav.setsampwidth(2)
-                wav.setframerate(16000)
-                for _ in range(16000):
-                    wav.writeframes(struct.pack('h', 0))
-            temp_path = f.name
-        
-        with open(temp_path, "rb") as f:
-            audio_bytes = f.read()
-            
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            wav.writeframes(struct.pack("<16000h", *([0] * 16000)))
+        audio_bytes = buf.getvalue()
         print("Audio bytes length:", len(audio_bytes))
-        
-        # AudioProcessor logic
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".webm") as f2:
-            f2.write(audio_bytes)
-            temp2_path = f2.name
-            
-        print("Loading audio with whisper...")
-        audio_np = whisper.load_audio(temp2_path)
-        print("Audio loaded, length:", len(audio_np))
-        result = model.transcribe(audio_np, language="en", fp16=False)
-        print("Result:", result.get("text", ""))
-        
-        os.remove(temp_path)
-        os.remove(temp2_path)
+
+        client = Groq(api_key=groq_api_key)
+        result = client.audio.transcriptions.create(
+            file=("test.wav", audio_bytes, "audio/wav"),
+            model="whisper-large-v3-turbo",
+            language="en",
+        )
+        print("Result:", getattr(result, "text", ""))
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        print(f"Transcription test failed cleanly: {e}")
+
 
 if __name__ == "__main__":
     transcribe_test()
