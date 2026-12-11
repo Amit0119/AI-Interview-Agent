@@ -886,14 +886,14 @@ def main():
 
     # ---- Sidebar ----
     gemini_api_key = os.getenv("GOOGLE_API_KEY")
-    hf_api_token = os.getenv("HUGGINGFACEHUB_API_TOKEN")
+    hf_api_token = os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN")
     if gemini_api_key:
         st.session_state.gemini_api_key = gemini_api_key
     else:
         st.sidebar.error("Developer: Please set GOOGLE_API_KEY in .env or environment variables")
 
     if not hf_api_token:
-        st.sidebar.warning("⚠️ HUGGINGFACEHUB_API_TOKEN not set — resume processing requires it.")
+        st.sidebar.warning("⚠️ HUGGINGFACEHUB_API_TOKEN (or HF_TOKEN) not set — resume processing requires it.")
 
     st.sidebar.markdown("### 📄 Resume Upload")
     uploaded_files = st.sidebar.file_uploader(
@@ -904,7 +904,7 @@ def main():
         if not st.session_state.get("gemini_api_key"):
             st.sidebar.error("Please configure GOOGLE_API_KEY in environment variables first.")
         elif not hf_api_token:
-            st.sidebar.error("Please configure HUGGINGFACEHUB_API_TOKEN in environment variables first.")
+            st.sidebar.error("Please configure HUGGINGFACEHUB_API_TOKEN (or HF_TOKEN) in environment variables first.")
         else:
             with st.spinner("🔄 Processing your resume..."):
                 try:
