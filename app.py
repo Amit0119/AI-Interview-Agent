@@ -16,7 +16,7 @@ from langchain_huggingface import HuggingFaceEndpointEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_classic.chains import RetrievalQA
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 import edge_tts
 
 load_dotenv()
@@ -628,6 +628,25 @@ def fallback_evaluate_answer(question: str, answer: str, resume_text: str) -> di
     return {"score": score, "feedback": feedback, "word_count": word_count, "categories": categories}
 
 
+def extract_response_text(response) -> str:
+    """Safely extract plain text from LangChain AIMessage across str/list content formats."""
+    text_attr = getattr(response, "text", None)
+    if isinstance(text_attr, str) and text_attr.strip():
+        return text_attr.strip()
+    content = getattr(response, "content", "")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(item.get("text", ""))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "".join(parts).strip()
+    return str(content).strip()
+
+
 def evaluate_answer(llm, question: str, answer: str, resume_text: str) -> dict:
     """Evaluate a single answer using Gemini and strict scoring."""
     word_count = len(answer.split())
@@ -657,7 +676,7 @@ def evaluate_answer(llm, question: str, answer: str, resume_text: str) -> dict:
     
     try:
         response = llm.invoke(prompt)
-        content = response.content.strip()
+        content = extract_response_text(response)
         if content.startswith("```json"):
             content = content.replace("```json", "").replace("```", "").strip()
         elif content.startswith("```"):
@@ -773,7 +792,7 @@ def generate_question(llm, resume_text: str, full_history: List[dict]) -> str:
     )
     try:
         response = llm.invoke(prompt)
-        question = response.content.strip()
+        question = extract_response_text(response)
         if not question:
             return get_question_from_bank(full_history, st.session_state.get("interview_type", "mixed"), st.session_state.get("difficulty", "medium"))
         return question
@@ -892,9 +911,6 @@ def main():
     else:
         st.sidebar.error("Developer: Please set GOOGLE_API_KEY in .env or environment variables")
 
-    if not hf_api_token:
-        st.sidebar.warning("⚠️ HUGGINGFACEHUB_API_TOKEN (or HF_TOKEN) not set — resume processing requires it.")
-
     st.sidebar.markdown("### 📄 Resume Upload")
     uploaded_files = st.sidebar.file_uploader(
         "Upload Resume (PDF)", type=["pdf"], accept_multiple_files=True, label_visibility="collapsed"
@@ -903,8 +919,6 @@ def main():
     if uploaded_files and st.session_state.qa_chain is None:
         if not st.session_state.get("gemini_api_key"):
             st.sidebar.error("Please configure GOOGLE_API_KEY in environment variables first.")
-        elif not hf_api_token:
-            st.sidebar.error("Please configure HUGGINGFACEHUB_API_TOKEN (or HF_TOKEN) in environment variables first.")
         else:
             with st.spinner("🔄 Processing your resume..."):
                 try:
@@ -919,13 +933,24 @@ def main():
                         splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=100)
                         chunks = splitter.split_text(all_text)
 
-                        embeddings = HuggingFaceEndpointEmbeddings(
-                            model="sentence-transformers/all-MiniLM-L6-v2",
-                            huggingfacehub_api_token=hf_api_token,
-                        )
-                        vectorstore = FAISS.from_texts(chunks, embeddings)
+                        vectorstore = None
+                        if hf_api_token:
+                            try:
+                                hf_embeddings = HuggingFaceEndpointEmbeddings(
+                                    model="sentence-transformers/all-MiniLM-L6-v2",
+                                    huggingfacehub_api_token=hf_api_token,
+                                )
+                                vectorstore = FAISS.from_texts(chunks, hf_embeddings)
+                            except Exception:
+                                vectorstore = None
 
-                        llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0.7)
+                        if vectorstore is None:
+                            google_embeddings = GoogleGenerativeAIEmbeddings(
+                                model="models/gemini-embedding-001"
+                            )
+                            vectorstore = FAISS.from_texts(chunks, google_embeddings)
+
+                        llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite", temperature=0.7)
 
                         st.session_state.llm = llm
                         st.session_state.resume_text = all_text
